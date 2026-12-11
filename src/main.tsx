@@ -5,6 +5,7 @@ import '@fontsource-variable/manrope';
 import './styles.css';
 import './auth.css';
 import './sidebar.css';
+import { startWebAnalytics } from './webAnalytics';
 
 // /admin abre o painel do proprietário (código separado: clientes comuns não baixam nada dele). A permissão é decidida pelo servidor, não por esta rota.
 const Admin = lazy(() => import('./admin/AdminApp'));
@@ -18,5 +19,7 @@ const App = lazy(() => import('./App'));
 const Landing = lazy(() => import('./landing/Landing').then(m => ({ default: m.Landing })));
 const hasUsedApp = (() => { try { return Boolean(localStorage.getItem('pedidocerto.lastAccess')); } catch { return false; } })();
 const showLanding = location.pathname === '/' && !hasUsedApp;
+// Visitas do painel do proprietário não entram na contagem do site.
+if (!isAdmin) startWebAnalytics();
 const page = isAdmin ? <Admin /> : legalPath ? <Legal path={legalPath} /> : showLanding ? <Landing /> : <App />;
 ReactDOM.createRoot(document.getElementById('root')!).render(<React.StrictMode><Suspense fallback={null}>{page}</Suspense></React.StrictMode>);

@@ -6,4 +6,6 @@ interface ImportMetaEnv {
   readonly VITE_QUOTES_API_URL?: string;
   /** `on` = versão comercial: o app só abre com conta e licença ativa (veja docs/ACESSO_E_TRANSICAO.md). Vazio = modo local sem conta. */
   readonly VITE_REQUIRE_LOGIN?: string;
+  /** Token do Cloudflare Web Analytics (instalação manual). Vazio = sem contagem de visitas. Veja src/webAnalytics.ts. */
+  readonly VITE_CF_BEACON_TOKEN?: string;
 }

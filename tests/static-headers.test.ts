@@ -5,9 +5,9 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const script = resolve('scripts/generate-headers.mjs');
-function generate(apiUrl?: string): string {
+function generate(apiUrl?: string, extra: Record<string, string> = {}): string {
   const dir = mkdtempSync(join(tmpdir(), 'hdr-')); mkdirSync(join(dir, 'dist'));
-  execFileSync('node', [script], { cwd: dir, env: { PATH: process.env.PATH ?? '', ...(apiUrl !== undefined ? { VITE_API_URL: apiUrl } : {}) }, stdio: 'pipe' });
+  execFileSync('node', [script], { cwd: dir, env: { PATH: process.env.PATH ?? '', ...(apiUrl !== undefined ? { VITE_API_URL: apiUrl } : {}), ...extra }, stdio: 'pipe' });
   return readFileSync(join(dir, 'dist', '_headers'), 'utf8');
 }
 const csp = (h: string) => /Content-Security-Policy: (.*)/.exec(h)?.[1] ?? '';
@@ -24,6 +24,13 @@ describe('Cabeçalhos de segurança da hospedagem estática (Cloudflare Pages)',
   });
   it('com VITE_API_URL libera exatamente a origem da API em connect-src (sem caminho)', () => {
     expect(csp(generate('https://api-hml.exemplo.com.br/qualquer/caminho'))).toContain("connect-src 'self' https://api-hml.exemplo.com.br;");
+  });
+  it('com VITE_CF_BEACON_TOKEN libera só o script e o envio do Cloudflare Web Analytics', () => {
+    const p = csp(generate(undefined, { VITE_CF_BEACON_TOKEN: 'a'.repeat(32) }));
+    expect(p).toContain("script-src 'self' https://static.cloudflareinsights.com;");
+    expect(p).toContain("connect-src 'self' https://cloudflareinsights.com;");
+    expect(csp(generate())).not.toContain('cloudflareinsights');
+    expect(() => generate(undefined, { VITE_CF_BEACON_TOKEN: 'nao-e-token' })).toThrow();
   });
   it('/admin não é indexado nem guardado em cache', () => {
     const h = generate();
