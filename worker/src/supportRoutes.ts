@@ -32,6 +32,33 @@ async function messagesOf(db: D1Like, ids: string[]): Promise<Map<string, Messag
 export const publicTicket = (t: TicketRow, msgs: MessageRow[]) => ({ id: t.id, kind: t.kind, status: t.status, assistant: assistantOf(t.assistant), createdAt: t.created_at, updatedAt: t.updated_at, unread: t.unread_for_user > 0,
   messages: msgs.map(m => ({ id: m.id, author: m.author, body: m.body, createdAt: m.created_at })) });
 
+// ── Caixa da equipe (painel administrativo e Dabi Hub) ─────────────
+
+export type InboxRow = TicketRow & { email: string | null; holder_name: string | null; license_id: string | null; user_id: string };
+export type InboxTicket = { row: InboxRow; messages: MessageRow[] };
+
+/** Conversas para a equipe: as mais recentes (ou só as abertas, ou uma só), com mensagens e o total aguardando resposta. */
+export async function teamInbox(db: D1Like, o: { onlyOpen?: boolean; id?: string; limit: number }): Promise<{ openCount: number; tickets: InboxTicket[]; truncated: boolean }> {
+  const where = o.id ? 'WHERE t.id = ?1' : o.onlyOpen ? "WHERE t.status = 'open'" : '';
+  const limit = Math.max(1, Math.min(Math.trunc(o.limit), 200));
+  const rows = (await db.prepare(`SELECT t.id, t.kind, t.status, t.created_at, t.updated_at, t.unread_for_user, t.assistant, t.user_id, u.email, l.holder_name, l.id AS license_id
+     FROM support_tickets t LEFT JOIN users u ON u.id = t.user_id LEFT JOIN licenses l ON l.user_id = t.user_id ${where} ORDER BY t.updated_at DESC LIMIT ${limit + 1}`).bind(...(o.id ? [o.id] : [])).all<InboxRow>()).results;
+  const page = rows.slice(0, limit);
+  const msgs = await messagesOf(db, page.map(r => r.id));
+  const open = await db.prepare("SELECT COUNT(*) AS n FROM support_tickets WHERE status = 'open'").bind().first<{ n: number }>();
+  return { openCount: open?.n ?? 0, tickets: page.map(row => ({ row, messages: msgs.get(row.id) ?? [] })), truncated: rows.length > limit };
+}
+
+/** Resposta da equipe: vira mensagem `team` e a conversa fica respondida; o cliente vê "Resposta nova" no botão de suporte. */
+export const teamReplyStatements = (db: D1Like, id: string, text: string, iso: string) => [
+  db.prepare("INSERT INTO support_messages (id, ticket_id, author, body, created_at) VALUES (?1, ?2, 'team', ?3, ?4)").bind(messageId(), id, text, iso),
+  db.prepare("UPDATE support_tickets SET status = 'answered', unread_for_user = 1, updated_at = ?1 WHERE id = ?2").bind(iso, id),
+];
+export const teamCloseStatement = (db: D1Like, id: string, iso: string) =>
+  db.prepare("UPDATE support_tickets SET status = 'closed', updated_at = ?1 WHERE id = ?2 AND status <> 'closed'").bind(iso, id);
+/** Texto da resposta da equipe, já limpo; null se vazio ou longo demais. */
+export const cleanTeamReply = cleanBody;
+
 async function auth(request: Request, env: SupportEnv, now: Date, write: boolean) {
   const r = await resolveSession(request, env, now);
   if (!r.ok) return { ok: false as const, res: apiError(r.status, r.error, r.message) };
