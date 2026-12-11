@@ -11,13 +11,18 @@ if (raw && raw.trim() !== 'same-origin') {
   if (u.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(u.hostname)) throw new Error('VITE_API_URL precisa ser https (ou localhost).');
   apiOrigin = u.origin;
 }
+// Cloudflare Web Analytics (opcional): com VITE_CF_BEACON_TOKEN o app carrega o beacon (src/webAnalytics.ts) e a política
+// libera só o script e o envio dele. Sem o token, nada muda.
+const beaconToken = (process.env.VITE_CF_BEACON_TOKEN ?? (existsSync('.env.production') ? /^VITE_CF_BEACON_TOKEN=(.*)$/m.exec(readFileSync('.env.production', 'utf8'))?.[1] : '') ?? '').trim();
+if (beaconToken && !/^[a-f0-9]{32}$/.test(beaconToken)) throw new Error('VITE_CF_BEACON_TOKEN inválido (32 caracteres hexadecimais).');
+const beacon = Boolean(beaconToken);
 const csp = [
   "default-src 'self'",
-  "script-src 'self'",
+  `script-src 'self'${beacon ? ' https://static.cloudflareinsights.com' : ''}`,
   "style-src 'self' 'unsafe-inline'", // o app usa atributos style inline do React; scripts continuam restritos a 'self'
   "img-src 'self' data:",
   "font-src 'self'",
-  `connect-src 'self'${apiOrigin ? ` ${apiOrigin}` : ''}`,
+  `connect-src 'self'${apiOrigin ? ` ${apiOrigin}` : ''}${beacon ? ' https://cloudflareinsights.com' : ''}`,
   "manifest-src 'self'",
   "worker-src 'self'",
   "object-src 'none'",
