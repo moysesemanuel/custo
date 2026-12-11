@@ -2,9 +2,12 @@ import { addMs, normalizeEmail } from './accounts';
 import { AUDIT_RETENTION_DAYS, HUB_ACTOR_PREFIX, auditStatement, extendTrial, getCustomer, listCustomers, overview, pruneAudit, type CustomerRow } from './adminStore';
 import { apiError, json, readJsonBody } from './http';
 import {
-  HUB_ACCOUNT_SEARCH, HUB_CONTRACT_VERSION, HUB_PATHS, HUB_TRIAL_EXTENSION,
+  HUB_ACCOUNT_SEARCH, HUB_CONTRACT_VERSION, HUB_PATHS, HUB_SUPPORT, HUB_TRIAL_EXTENSION,
   type HubAccount, type HubAccountCapability, type HubAccountList, type HubAccountActionResult, type HubHealth, type HubHealthCheck, type HubOverview,
+  type HubSupportActionResult, type HubSupportCapability, type HubSupportInbox, type HubSupportTicket,
 } from './hubContract';
+import { cleanTeamReply, teamCloseStatement, teamInbox, teamReplyStatements, type InboxTicket } from './supportRoutes';
+import { ASSISTANTS, assistantOf } from '../../shared/supportPersona';
 import { LICENSE_ID_PATTERN } from './licenses';
 import { consumeRateLimit, type D1Like } from './store';
 
@@ -13,8 +16,9 @@ import { consumeRateLimit, type D1Like } from './store';
  *
  * Dois segredos, cada um só vale nas suas rotas (sem sessão nem cookie; sem o segredo configurado: 503):
  * - `DABI_HUB_TOKEN`: /health e /overview. Somente leitura e só contagens agregadas, nunca dados de cliente.
- * - `DABI_HUB_ADMIN_TOKEN`: /accounts (busca por e-mail/nome, bloquear, desbloquear, prorrogar teste). Precisa ser
- *   DIFERENTE do de leitura. Toda ação vai para `admin_audit` com autor `hub:<e-mail de quem agiu no hub>`.
+ * - `DABI_HUB_ADMIN_TOKEN`: /accounts (busca por e-mail/nome, bloquear, desbloquear, prorrogar teste) e /support
+ *   (caixa de suporte: ler, responder e encerrar conversas). Precisa ser DIFERENTE do de leitura. Toda ação vai
+ *   para `admin_audit` com autor `hub:<e-mail de quem agiu no hub>`.
  * Receitas, orçamentos, encomendas e afins nunca saem por aqui.
  */
 export type HubEnv = { DB: D1Like; DABI_HUB_TOKEN?: string; DABI_HUB_ADMIN_TOKEN?: string; APP_ENV?: string };
@@ -45,6 +49,8 @@ async function authorize(request: Request, secret: string | undefined, notConfig
 }
 
 const ACCOUNT_ACTIONS = /^\/api\/hub\/v1\/accounts\/([^/]+)\/actions$/;
+const SUPPORT_ACTIONS = /^\/api\/hub\/v1\/support\/([^/]+)\/actions$/;
+const TICKET_ID = /^stk_[A-Za-z0-9_-]{12}$/;
 /** Limite de ações do hub por minuto (todas as contas juntas). Leituras não contam. */
 export const HUB_WRITE_PER_MINUTE = 30;
 
@@ -64,16 +70,21 @@ export async function hubRoute(request: Request, env: HubEnv, deps: HubDeps, pat
   }
 
   const action = ACCOUNT_ACTIONS.exec(path);
-  if (path !== HUB_PATHS.accounts && !action) return apiError(404, 'NOT_FOUND', 'Rota não encontrada.');
-  if (method !== (action ? 'POST' : 'GET')) return apiError(405, 'METHOD_NOT_ALLOWED', 'Método não permitido.');
+  const supportAction = SUPPORT_ACTIONS.exec(path);
+  const isList = path === HUB_PATHS.accounts || path === HUB_PATHS.support;
+  if (!isList && !action && !supportAction) return apiError(404, 'NOT_FOUND', 'Rota não encontrada.');
+  if (method !== (isList ? 'GET' : 'POST')) return apiError(405, 'METHOD_NOT_ALLOWED', 'Método não permitido.');
   // O token de contas precisa ser outro: se for igual ao de leitura, quem só deveria ler também gerenciaria contas.
   const denied = await authorize(request, env.DABI_HUB_ADMIN_TOKEN, env.DABI_HUB_ADMIN_TOKEN === env.DABI_HUB_TOKEN);
   if (denied) return denied;
 
-  if (!action) return json(await searchAccounts(env, iso, new URL(request.url).searchParams.get('q')));
+  const params = new URL(request.url).searchParams;
+  if (path === HUB_PATHS.accounts) return json(await searchAccounts(env, iso, params.get('q')));
+  if (path === HUB_PATHS.support) return json(await supportInbox(env, iso, params.get('status') === 'open'));
   const rate = await consumeRateLimit(env.DB, 'hub', 'hub-write', HUB_WRITE_PER_MINUTE, 60, deps.now().getTime());
   if (!rate.allowed) return apiError(429, 'RATE_LIMITED', 'Muitas ações seguidas. Aguarde um instante.', { 'Retry-After': String(rate.retryAfterSeconds) });
-  return accountAction(request, env, iso, decodeURIComponent(action[1]));
+  if (supportAction) return supportTicketAction(request, env, iso, decodeURIComponent(supportAction[1]));
+  return accountAction(request, env, iso, decodeURIComponent(action![1]));
 }
 
 async function health(env: HubEnv, iso: string): Promise<HubHealth> {
@@ -194,5 +205,61 @@ async function accountAction(request: Request, env: HubEnv, iso: string, account
   const after = await getCustomer(env.DB, accountId);
   if (!after) return notFound();
   const result: HubAccountActionResult = { contract: HUB_CONTRACT_VERSION, system: SYSTEM, account: toHubAccount(after, iso), changed };
+  return json(result);
+}
+
+// ── Caixa de suporte ─────────────────────────────────────────────
+
+const SUPPORT_CAPABILITIES: HubSupportCapability[] = ['reply', 'close'];
+
+function toHubTicket({ row, messages }: InboxTicket): HubSupportTicket {
+  const assistant = ASSISTANTS[assistantOf(row.assistant)].name;
+  return {
+    id: row.id, kind: row.kind, status: row.status, createdAt: row.created_at, updatedAt: row.updated_at,
+    customer: { name: row.holder_name, email: row.email, account: null },
+    messages: messages.map(m => ({
+      id: m.id, body: m.body, createdAt: m.created_at,
+      author: m.author === 'user' ? 'customer' : m.author,
+      authorName: m.author === 'ai' ? assistant : null,
+    })),
+  };
+}
+
+async function supportInbox(env: HubEnv, iso: string, onlyOpen: boolean): Promise<HubSupportInbox> {
+  const inbox = await teamInbox(env.DB, { onlyOpen, limit: HUB_SUPPORT.listLimit });
+  return {
+    contract: HUB_CONTRACT_VERSION, system: SYSTEM, generatedAt: iso, capabilities: SUPPORT_CAPABILITIES,
+    openCount: inbox.openCount, tickets: inbox.tickets.map(toHubTicket), truncated: inbox.truncated,
+  };
+}
+
+const ticketNotFound = () => apiError(404, 'TICKET_NOT_FOUND', 'Conversa não encontrada.');
+
+async function supportTicketAction(request: Request, env: HubEnv, iso: string, ticketId: string): Promise<Response> {
+  if (!TICKET_ID.test(ticketId)) return ticketNotFound();
+  const body = await readJsonBody(request, 8192);
+  if (!body.ok) return apiError(400, 'INVALID_REQUEST', 'Corpo da requisição inválido.');
+  const b = (body.data ?? {}) as { action?: unknown; actor?: unknown; message?: unknown };
+  const actor = normalizeEmail(b.actor);
+  if (!actor) return apiError(400, 'INVALID_REQUEST', 'Informe quem está agindo (actor).');
+  if (b.action !== 'reply' && b.action !== 'close') return apiError(400, 'UNSUPPORTED_ACTION', 'Ação não suportada.');
+
+  const current = (await teamInbox(env.DB, { id: ticketId, limit: 1 })).tickets[0];
+  if (!current) return ticketNotFound();
+  const audit = { at: iso, adminUserId: `${HUB_ACTOR_PREFIX}${actor}`, licenseId: current.row.license_id, targetUserId: current.row.user_id };
+
+  if (b.action === 'reply') {
+    if (current.row.status === 'closed') return apiError(409, 'TICKET_CLOSED', 'Esta conversa já foi encerrada.');
+    const text = cleanTeamReply(b.message);
+    if (!text || text.length > HUB_SUPPORT.replyMax) return apiError(400, 'INVALID_REQUEST', `Escreva a resposta (até ${HUB_SUPPORT.replyMax} caracteres).`);
+    await env.DB.batch([...teamReplyStatements(env.DB, ticketId, text, iso), auditStatement(env.DB, { ...audit, action: 'support.reply' })]);
+  } else {
+    await env.DB.batch([teamCloseStatement(env.DB, ticketId, iso), auditStatement(env.DB, { ...audit, action: 'support.close' })]);
+  }
+
+  await pruneAudit(env.DB, addMs(iso, -AUDIT_RETENTION_DAYS * DAY));
+  const after = (await teamInbox(env.DB, { id: ticketId, limit: 1 })).tickets[0];
+  if (!after) return ticketNotFound();
+  const result: HubSupportActionResult = { contract: HUB_CONTRACT_VERSION, system: SYSTEM, ticket: toHubTicket(after) };
   return json(result);
 }

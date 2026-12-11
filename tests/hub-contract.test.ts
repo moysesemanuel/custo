@@ -190,3 +190,85 @@ describe('Contas: ações', () => {
     ]);
   });
 });
+
+// ── Caixa de suporte (mesmo segredo de contas) ─────────────────────────────
+const support = (path = '', o: { token?: string | null; method?: string; body?: unknown } = {}) =>
+  srv.handle(new Request(`https://api.exemplo.test/api/hub/v1/support${path}`, {
+    method: o.method ?? (o.body !== undefined ? 'POST' : 'GET'),
+    headers: { ...(o.token === null ? {} : { authorization: `Bearer ${o.token ?? ADMIN_TOKEN}` }), ...(o.body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    ...(o.body !== undefined ? { body: JSON.stringify(o.body) } : {}),
+  }), { ...srv.env, DABI_HUB_TOKEN: TOKEN, DABI_HUB_ADMIN_TOKEN: ADMIN_TOKEN });
+/** Reclamação não passa pela IA: a conversa nasce aguardando a equipe. */
+let customer: Awaited<ReturnType<Server['login']>> | undefined;
+async function complaint(message = 'O orçamento saiu com o valor errado.') {
+  customer = await srv.login('ana@exemplo.com', 'Celular');
+  const r = await srv.request('POST', '/api/support', { session: customer, body: { kind: 'complaint', message } });
+  expect(r.status).toBe(201);
+  return ((await r.json()) as { ticket: { id: string } }).ticket.id;
+}
+const ticketAction = (id: string, body: Record<string, unknown>) => support(`/${id}/actions`, { body: { actor: HUB_ADMIN, ...body } });
+
+describe('Suporte: autorização', () => {
+  it('só o segredo de contas; o de leitura não vê mensagens de clientes', async () => {
+    expect((await support('', { token: TOKEN })).status).toBe(401);
+    expect((await support('', { token: null })).status).toBe(401);
+    expect((await support()).status).toBe(200);
+  });
+  it('métodos e rotas', async () => {
+    expect((await support('', { method: 'POST' })).status).toBe(405);
+    expect((await support('/stk_000000000000/actions', { method: 'GET' })).status).toBe(405);
+    expect((await support('/stk_000000000000')).status).toBe(404);
+  });
+});
+
+describe('Suporte: caixa', () => {
+  it('lista as conversas com cliente, mensagens e o total aguardando', async () => {
+    srv.db.raw.prepare("UPDATE licenses SET holder_name = 'Ana Souza' WHERE email = 'ana@exemplo.com'").run();
+    const id = await complaint();
+    const r = await support('?status=open');
+    expect(r.status).toBe(200);
+    const body = await j(r);
+    expect(body).toMatchObject({ contract: HUB_CONTRACT_VERSION, system: 'preco-certo', capabilities: ['reply', 'close'], openCount: 1, truncated: false });
+    expect(body.tickets).toHaveLength(1);
+    expect(body.tickets[0]).toMatchObject({ id, kind: 'complaint', status: 'open', customer: { name: 'Ana Souza', email: 'ana@exemplo.com' } });
+    expect(body.tickets[0].messages.map((m: { author: string; body: string }) => [m.author, m.body])).toEqual([['customer', 'O orçamento saiu com o valor errado.']]);
+  });
+  it('responder: vira mensagem da equipe, a conversa fica respondida e o cliente vê a resposta', async () => {
+    const id = await complaint();
+    const r = await ticketAction(id, { action: 'reply', message: '  Corrigimos, pode conferir.  ' });
+    expect(r.status).toBe(200);
+    const { ticket } = await j(r);
+    expect(ticket.status).toBe('answered');
+    expect(ticket.messages.at(-1)).toMatchObject({ author: 'team', body: 'Corrigimos, pode conferir.' });
+    expect((await j(await support('?status=open'))).openCount).toBe(0);
+    const mine = (await (await srv.request('GET', '/api/support', { session: customer })).json()) as { tickets: { unread: boolean; messages: { author: string }[] }[] };
+    expect(mine.tickets[0]).toMatchObject({ unread: true });
+    expect(mine.tickets[0].messages.at(-1)?.author).toBe('team');
+  });
+  it('encerrar; responder conversa encerrada é recusado', async () => {
+    const id = await complaint();
+    expect((await j(await ticketAction(id, { action: 'close' }))).ticket.status).toBe('closed');
+    const r = await ticketAction(id, { action: 'reply', message: 'Oi' });
+    expect(r.status).toBe(409);
+    expect((await j(r)).error).toBe('TICKET_CLOSED');
+  });
+  it('resposta vazia ou longa demais, ação desconhecida e conversa inexistente', async () => {
+    const id = await complaint();
+    expect((await j(await ticketAction(id, { action: 'reply', message: '   ' }))).error).toBe('INVALID_REQUEST');
+    expect((await j(await ticketAction(id, { action: 'reply', message: 'x'.repeat(2001) }))).error).toBe('INVALID_REQUEST');
+    expect((await j(await ticketAction(id, { action: 'delete' }))).error).toBe('UNSUPPORTED_ACTION');
+    expect((await j(await ticketAction(id, { action: 'close', actor: '' }))).error).toBe('INVALID_REQUEST');
+    const missing = await ticketAction('stk_000000000000', { action: 'close' });
+    expect(missing.status).toBe(404);
+    expect((await j(missing)).error).toBe('TICKET_NOT_FOUND');
+  });
+  it('a auditoria registra que a resposta e o encerramento vieram do hub', async () => {
+    const id = await complaint();
+    await ticketAction(id, { action: 'reply', message: 'Resolvido.' });
+    await ticketAction(id, { action: 'close' });
+    expect(srv.table('admin_audit').map(a => [a.action, a.admin_user_id, a.result])).toEqual([
+      ['support.reply', `hub:${HUB_ADMIN}`, 'ok'],
+      ['support.close', `hub:${HUB_ADMIN}`, 'ok'],
+    ]);
+  });
+});
