@@ -1,5 +1,8 @@
 import { addMs, normalizeEmail } from './accounts';
-import { AUDIT_RETENTION_DAYS, HUB_ACTOR_PREFIX, auditStatement, extendTrial, getCustomer, listCustomers, overview, pruneAudit, type CustomerRow } from './adminStore';
+import { AUDIT_RETENTION_DAYS, HUB_ACTOR_PREFIX, auditStatement, extendTrial, getCustomer, listCustomers, metrics, overview, pruneAudit, type CustomerRow } from './adminStore';
+import { EMAIL_BUDGET_SCOPE, emailDailyLimit, GLOBAL_EMAIL_KEY } from './authRoutes';
+import { aiDailyLimit, aiUsedToday, type SupportEnv } from './supportRoutes';
+import { FREE_TIER_CAPACITY } from '../../shared/capacity';
 import { apiError, json, readJsonBody } from './http';
 import {
   HUB_ACCOUNT_SEARCH, HUB_CONTRACT_VERSION, HUB_PATHS, HUB_SUPPORT, HUB_TRIAL_EXTENSION,
@@ -9,7 +12,7 @@ import {
 import { cleanTeamReply, teamCloseStatement, teamInbox, teamReplyStatements, type InboxTicket } from './supportRoutes';
 import { ASSISTANTS, assistantOf } from '../../shared/supportPersona';
 import { LICENSE_ID_PATTERN } from './licenses';
-import { consumeRateLimit, type D1Like } from './store';
+import { consumeRateLimit, windowCount, type D1Like } from './store';
 
 /**
  * Integração com o Dabi Hub (painel central da Dabi Tech). Contrato em `./hubContract.ts`.
@@ -21,7 +24,7 @@ import { consumeRateLimit, type D1Like } from './store';
  *   para `admin_audit` com autor `hub:<e-mail de quem agiu no hub>`.
  * Receitas, orçamentos, encomendas e afins nunca saem por aqui.
  */
-export type HubEnv = { DB: D1Like; DABI_HUB_TOKEN?: string; DABI_HUB_ADMIN_TOKEN?: string; APP_ENV?: string };
+export type HubEnv = { DB: D1Like; DABI_HUB_TOKEN?: string; DABI_HUB_ADMIN_TOKEN?: string; APP_ENV?: string; EMAIL_DAILY_LIMIT?: string } & Partial<Omit<SupportEnv, 'DB'>>;
 export type HubDeps = { now: () => Date };
 
 const SYSTEM = 'preco-certo';
@@ -109,24 +112,52 @@ async function health(env: HubEnv, iso: string): Promise<HubHealth> {
 }
 
 async function summary(env: HubEnv, iso: string): Promise<HubOverview> {
-  const [o, open] = await Promise.all([
+  const nowMs = Date.parse(iso);
+  const [o, open, m, emailsToday, aiToday] = await Promise.all([
     overview(env.DB, iso, addMs(iso, -30 * DAY), addMs(iso, -7 * DAY)),
     env.DB.prepare("SELECT COUNT(*) AS n FROM support_tickets WHERE status = 'open'").bind().first<{ n: number }>(),
+    // As mesmas contagens da Visão geral do /admin (atividade e situação das licenças); a janela curta deixa a consulta leve.
+    metrics(env.DB, iso, addMs(iso, -7 * DAY)),
+    windowCount(env.DB, GLOBAL_EMAIL_KEY, EMAIL_BUDGET_SCOPE, 86_400, nowMs),
+    aiUsedToday(env as SupportEnv, nowMs),
   ]);
   const n = (v: number | null | undefined) => Number(v ?? 0);
   const openTickets = n(open?.n);
+  const trialEnding = n(m.status?.trial_ending);
+  const active7d = n(m.activity?.d7);
   return {
     contract: HUB_CONTRACT_VERSION,
     system: SYSTEM,
     generatedAt: iso,
-    accounts: { total: n(o?.total), active: n(o?.active), new30d: n(o?.new_30d) },
+    accounts: { total: n(o?.total), active: n(o?.active), new30d: n(o?.new_30d), trial: n(m.status?.trial_running) + trialEnding + n(m.status?.trial_not_started) },
     support: { open: openTickets },
     metrics: [
       { key: 'recent_users_7d', label: 'Usaram o app', value: n(o?.recent_users_7d), format: 'number', hint: 'últimos 7 dias' },
+      { key: 'active_users_1d', label: 'Usaram o app hoje', value: n(m.activity?.d1), format: 'number', hint: 'últimas 24 h' },
+      { key: 'active_users_30d', label: 'Usaram o app no mês', value: n(m.activity?.d30), format: 'number', hint: 'últimos 30 dias' },
+      { key: 'trials_running', label: 'Testes em andamento', value: n(m.status?.trial_running) + trialEnding, format: 'number' },
+      { key: 'trials_ending', label: 'Testes vencendo', value: trialEnding, format: 'number', hint: 'em até 3 dias', attention: trialEnding > 0 },
+      { key: 'trials_not_started', label: 'Testes não iniciados', value: n(m.status?.trial_not_started), format: 'number', hint: 'começam no 1º acesso' },
+      { key: 'trials_ended', label: 'Testes encerrados', value: n(m.status?.trial_ended), format: 'number' },
+      { key: 'permanent', label: 'Licenças sem prazo', value: n(m.status?.permanent), format: 'number' },
       { key: 'active_sessions', label: 'Sessões ativas', value: n(o?.active_sessions), format: 'number' },
       { key: 'pending_first_login', label: 'Aguardando 1º acesso', value: n(o?.pending_first_login), format: 'number' },
       { key: 'suspended', label: 'Contas suspensas', value: n(o?.suspended), format: 'number' },
       { key: 'support_open', label: 'Suporte em aberto', value: openTickets, format: 'number', attention: openTickets > 0 },
+    ],
+    // O quadro "Plano gratuito" do /admin: quanto falta para os limites que o próprio app impõe.
+    usage: [
+      {
+        key: 'free_tier_accounts', label: 'Contas ativas no plano gratuito', used: active7d, limit: FREE_TIER_CAPACITY.pessimistic,
+        period: 'últimos 7 dias', source: 'Cloudflare (estimativa)',
+        hint: `Meta para continuar sem custo no cenário de uso intenso; no uso típico cabem cerca de ${FREE_TIER_CAPACITY.typical}.`,
+      },
+      { key: 'login_emails', label: 'E-mails de login', used: emailsToday, limit: emailDailyLimit(env), period: 'hoje (zera às 21h)', source: 'Resend' },
+      {
+        key: 'support_ai', label: 'Respostas da IA do suporte', used: aiToday, limit: aiDailyLimit(env as SupportEnv), period: 'hoje',
+        source: env.SUPPORT_AI_PROVIDER === 'anthropic' ? 'Claude' : 'Workers AI',
+        hint: 'Acima do limite, as dúvidas vão direto para a caixa de Suporte.',
+      },
     ],
   };
 }
