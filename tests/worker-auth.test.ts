@@ -483,8 +483,11 @@ describe('Administração (SQL do CLI) para contas', () => {
     const id = generateLicenseId();
     db.raw.exec(issueLicenseSql({ id, keyHash: await hashLicenseKey(generateLicenseKey()), quotaActive: 5, quotaDaily: 5, now: NOW.toISOString() }));
     db.raw.exec(bindLicenseEmailSql(id, 'bia@exemplo.com'));
+    // A contagem de sessões do CLI compara com o relógio real do SQLite ('now'): a sessão precisa ser criada agora,
+    // e não na data fixa do teste, senão ela já aparece vencida 30 dias depois de NOW.
+    clock = new Date();
     await login('bia@exemplo.com');
-    expect((db.raw.prepare(licenseStatusSql(id, '2026-11-12T03:00:00.000Z')).get() as Record<string, unknown>).active_sessions).toBe(1);
+    expect((db.raw.prepare(licenseStatusSql(id, `${clock.toISOString().slice(0, 10)}T03:00:00.000Z`)).get() as Record<string, unknown>).active_sessions).toBe(1);
     db.raw.exec(bindLicenseEmailSql(id, 'outro@exemplo.com')); // já tinha e-mail: não muda
     expect(table('licenses')[0].email).toBe('bia@exemplo.com');
   });

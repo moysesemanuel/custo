@@ -63,6 +63,13 @@ describe('Contrato v1', () => {
     expect(metric('suspended')).toBe(1);
     expect(metric('pending_first_login')).toBe(1);
     expect(metric('recent_users_7d')).toBe(1);
+    for (const key of ['active_users_1d', 'active_users_30d', 'trials_running', 'trials_ending', 'trials_not_started', 'trials_ended', 'permanent']) {
+      expect(typeof metric(key), key).toBe('number');
+    }
+    const usage = (key: string) => body.usage.find((u: { key: string }) => u.key === key);
+    expect(usage('free_tier_accounts')).toMatchObject({ used: 1, limit: 64 });
+    expect(usage('login_emails')).toMatchObject({ limit: expect.any(Number) });
+    expect(usage('support_ai')).toMatchObject({ used: 0, limit: expect.any(Number) });
     expect(JSON.stringify(body)).not.toMatch(/@exemplo\.com/);
   });
 });
